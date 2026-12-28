@@ -60,15 +60,27 @@ export class AIService implements IAIService {
           contents = message;
         }
 
-        const response = await ai.models.generateContent({
-          model: availableModels[0],
-          contents: contents,
-          config: {
-            temperature:0.2,
-            systemInstruction: systemInstruction || "You are a helpful customer support assistant. Answer the user's questions in a clear, brief, and concise manner, ensuring that your response is complete and straight to the point.",
-          },
-        });
-        return response.text ?? "";
+        let keyError: any = null;
+        for (const model of availableModels) {
+          try {
+            const response = await ai.models.generateContent({
+              model,
+              contents: contents,
+              config: {
+                temperature: 0.2,
+                systemInstruction: systemInstruction || "You are a helpful customer support assistant. Answer the user's questions in a clear, brief, and concise manner, ensuring that your response is complete and straight to the point.",
+              },
+            });
+            return response.text ?? "";
+          } catch (modelError: any) {
+            console.warn(`[AIService] Model ${model} failed:`, modelError.message || modelError);
+            keyError = modelError;
+          }
+        }
+
+        // Clear cached models for this key if all cached models failed
+        this.modelCache.delete(apiKey);
+        throw keyError || new AppError("All available Gemini chat models failed", STATUS_CODES.INTERNAL_SERVER_ERROR);
       } catch (error: any) {
         const maskedKey = this.commonService.maskApiKey(apiKey);
         console.warn(`[AIService] Failed to generate response with API key (${maskedKey}):`, error.message || error);
@@ -105,23 +117,47 @@ export class AIService implements IAIService {
 
     const availableModels: string[] = [];
 
+    const excludedKeywords = [
+      "embedding",
+      "robotics",
+      "computer-use",
+      "deep-research",
+      "tts",
+      "image",
+      "imagen",
+      "audio",
+      "live",
+      "video",
+      "transcribe",
+      "lyria",
+      "aqa",
+      "tuning",
+    ];
+
     for await (const model of models) {
+      const name = model.name?.toLowerCase() || "";
       if (
         model.name &&
         model.supportedActions?.includes("generateContent") &&
-        model.name.includes("gemini") &&
-        !model.name.includes("embedding") &&
-        !model.name.includes("robotics") &&
-        !model.name.includes("computer-use") &&
-        !model.name.includes("deep-research")
+        name.includes("gemini") &&
+        !excludedKeywords.some((kw) => name.includes(kw))
       ) {
         availableModels.push(model.name.replace("models/", ""));
       }
     }
 
     availableModels.sort((a, b) => {
-      const aVer = parseFloat(a.match(/gemini-(\d+\.\d+)/)?.[1] || "0");
-      const bVer = parseFloat(b.match(/gemini-(\d+\.\d+)/)?.[1] || "0");
+      // Prefer stable models over preview/experimental models
+      const isUnstable = (name: string) =>
+        name.includes("preview") || name.includes("exp");
+      const aUnstable = isUnstable(a);
+      const bUnstable = isUnstable(b);
+      if (aUnstable !== bUnstable) {
+        return aUnstable ? 1 : -1;
+      }
+
+      const aVer = parseFloat(a.match(/gemini-(\d+(?:\.\d+)?)/)?.[1] || "0");
+      const bVer = parseFloat(b.match(/gemini-(\d+(?:\.\d+)?)/)?.[1] || "0");
 
       if (aVer !== bVer) {
         return bVer - aVer;
